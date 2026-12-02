@@ -9,6 +9,7 @@ from __future__ import annotations
 from typing import Annotated, Optional
 
 from pydantic import (
+    AliasChoices,
     BaseModel,
     ConfigDict,
     Field,
@@ -157,6 +158,68 @@ class DefaultMemoryRequest(BaseModel):
     model_config = ConfigDict(populate_by_name=True, extra="ignore")
 
 
+def _alias(name: str, alias: str) -> AliasChoices:
+    """Accept the documented camelCase name and the snake_case variant."""
+    return AliasChoices(alias, name)
+
+
+class ReconcileRequest(BaseModel):
+    """Accounting snapshot submitted by the release engineer.
+
+    ``snapshot_seq`` orders snapshots. ``cluster_used_mib`` is the quota the
+    cluster already accounts for. ``counted_reservation_ids`` lists the
+    reservations whose whole batch is already inside that figure.
+
+    Both the documented camelCase names and snake_case names are accepted.
+    """
+
+    model_config = ConfigDict(populate_by_name=True, extra="ignore")
+
+    snapshot_seq: Annotated[
+        int, Field(ge=1, validation_alias=_alias("snapshot_seq", "snapshotSeq"))
+    ]
+    cluster_used_mib: Annotated[
+        int, Field(ge=0, validation_alias=_alias("cluster_used_mib", "clusterUsedMiB"))
+    ]
+    counted_reservation_ids: Annotated[
+        list[str],
+        Field(
+            default_factory=list,
+            validation_alias=_alias(
+                "counted_reservation_ids", "countedReservationIds"
+            ),
+        ),
+    ]
+
+    @field_validator("counted_reservation_ids")
+    @classmethod
+    def _clean_ids(cls, value: list[str]) -> list[str]:
+        cleaned: list[str] = []
+        for item in value:
+            if not isinstance(item, str) or not item.strip():
+                raise ValueError("reservation ids must be non-empty strings")
+            cleaned.append(item.strip())
+        return cleaned
+
+
+class ReconcileResponse(BaseModel):
+    namespace: str
+    snapshot_seq: int
+    previous_snapshot_seq: Optional[int]
+    cluster_used_mib: int
+    counted_reservation_ids: list[str]
+    ignored_released_ids: list[str]
+    settled_released_ids: list[str]
+    counted_reservations: int
+    uncounted_reservation_ids: list[str]
+    uncounted_reservations: int
+    uncounted_mib: int
+    quota_mib: int
+    remaining_mib: int
+    over_mib: int
+    over_quota: bool
+
+
 class ReservationResponse(BaseModel):
     reservation_id: str
     namespace: str
@@ -174,6 +237,9 @@ class ReleaseResponse(BaseModel):
     released_mib: int
     remaining_mib: int
     already_released: bool
+    # True when the withdrawal was settled against snapshot-counted usage.
+    counted_when_released: bool
+    pending_cluster_update: bool
 
 
 class ReservationDetail(BaseModel):
@@ -184,13 +250,21 @@ class ReservationDetail(BaseModel):
     default_memory_mib: int
     default_version: int
     released: bool
+    counted_in_snapshot: bool
+    released_from_snapshot: bool
 
 
 class NamespaceStatus(BaseModel):
     namespace: str
     quota_mib: int
+    # usage = cluster_used_mib + uncounted_mib (kept for backwards compat).
     used_mib: int
+    cluster_used_mib: int
+    uncounted_mib: int
+    uncounted_reservations: int
     remaining_mib: int
+    over_mib: int
     default_memory_mib: int
     default_version: int
     active_reservations: int
+    last_snapshot_seq: Optional[int]

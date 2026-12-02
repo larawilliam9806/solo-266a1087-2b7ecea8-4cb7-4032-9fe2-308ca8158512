@@ -6,6 +6,8 @@ from fastapi import FastAPI, HTTPException
 from .models import (
     DefaultMemoryRequest,
     NamespaceStatus,
+    ReconcileRequest,
+    ReconcileResponse,
     ReleaseResponse,
     ReservationDetail,
     ReservationResponse,
@@ -14,7 +16,9 @@ from .models import (
 from .store import (
     QuotaExceededError,
     ReservationStore,
+    StaleSnapshotError,
     UnknownNamespaceError,
+    UnknownReservationIdsError,
 )
 
 # Two built-in namespaces: name -> (quota MiB, default request MiB).
@@ -36,15 +40,19 @@ def create_app(store: ReservationStore | None = None) -> FastAPI:
     app.state.store = store or ReservationStore(BUILTIN_NAMESPACES)
 
     def _status_payload(state) -> NamespaceStatus:
-        active = sum(1 for r in state.reservations.values() if not r.released)
         return NamespaceStatus(
             namespace=state.name,
             quota_mib=state.quota_mib,
             used_mib=state.used_mib,
-            remaining_mib=state.quota_mib - state.used_mib,
+            cluster_used_mib=state.cluster_used_mib,
+            uncounted_mib=state.uncounted_mib,
+            uncounted_reservations=state.uncounted_count,
+            remaining_mib=state.remaining_mib,
+            over_mib=state.over_mib,
             default_memory_mib=state.default_memory_mib,
             default_version=state.default_version,
-            active_reservations=active,
+            active_reservations=state.active_count,
+            last_snapshot_seq=state.last_snapshot_seq,
         )
 
     @app.get("/health")
@@ -101,29 +109,85 @@ def create_app(store: ReservationStore | None = None) -> FastAPI:
             pod_count=reservation.pod_count,
             reserved_mib=reservation.reserved_mib,
             quota_mib=state.quota_mib,
-            remaining_mib=state.quota_mib - state.used_mib,
+            remaining_mib=reservation.remaining_after_mib,
             default_memory_mib=reservation.default_memory_mib,
             default_version=reservation.default_version,
+        )
+
+    @app.post(
+        "/namespaces/{namespace}/reconcile",
+        response_model=ReconcileResponse,
+        responses={
+            409: {"description": "stale or duplicate snapshot; nothing changed"},
+            422: {"description": "snapshot names unknown reservations; nothing changed"},
+        },
+    )
+    async def reconcile(namespace: str, body: ReconcileRequest) -> ReconcileResponse:
+        try:
+            outcome = await app.state.store.reconcile(
+                namespace,
+                snapshot_seq=body.snapshot_seq,
+                cluster_used_mib=body.cluster_used_mib,
+                counted_reservation_ids=body.counted_reservation_ids,
+            )
+        except UnknownNamespaceError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        except StaleSnapshotError as exc:
+            raise HTTPException(
+                status_code=409,
+                detail={
+                    "error": "stale_snapshot",
+                    "kind": exc.kind,
+                    "namespace": exc.namespace,
+                    "snapshot_seq": exc.snapshot_seq,
+                    "last_snapshot_seq": exc.last_snapshot_seq,
+                },
+            ) from exc
+        except UnknownReservationIdsError as exc:
+            raise HTTPException(
+                status_code=422,
+                detail={
+                    "error": "unknown_reservation_ids",
+                    "namespace": exc.namespace,
+                    "reservation_ids": exc.reservation_ids,
+                },
+            ) from exc
+        return ReconcileResponse(
+            namespace=outcome.namespace,
+            snapshot_seq=outcome.snapshot_seq,
+            previous_snapshot_seq=outcome.previous_snapshot_seq,
+            cluster_used_mib=outcome.cluster_used_mib,
+            counted_reservation_ids=outcome.counted_reservation_ids,
+            ignored_released_ids=outcome.ignored_released_ids,
+            settled_released_ids=outcome.settled_released_ids,
+            counted_reservations=outcome.counted_reservations,
+            uncounted_reservation_ids=outcome.uncounted_reservation_ids,
+            uncounted_reservations=outcome.uncounted_reservations,
+            uncounted_mib=outcome.uncounted_mib,
+            quota_mib=outcome.quota_mib,
+            remaining_mib=outcome.remaining_mib,
+            over_mib=outcome.over_mib,
+            over_quota=outcome.over_quota,
         )
 
     @app.post("/reservations/{reservation_id}/release", response_model=ReleaseResponse)
     async def release_reservation(reservation_id: str) -> ReleaseResponse:
         store = app.state.store
-        existing = await store.get_reservation(reservation_id)
-        if existing is None:
+        outcome = await store.release(reservation_id)
+        if outcome is None:
             raise HTTPException(
                 status_code=404,
                 detail=f"reservation {reservation_id!r} not found",
             )
-        already = existing.released
-        reservation = await store.release(reservation_id)
-        state = await store.get_namespace_status(reservation.namespace)
+        reservation = outcome.reservation
         return ReleaseResponse(
             reservation_id=reservation.reservation_id,
             namespace=reservation.namespace,
-            released_mib=0 if already else reservation.reserved_mib,
-            remaining_mib=state.quota_mib - state.used_mib,
-            already_released=already,
+            released_mib=outcome.released_mib,
+            remaining_mib=outcome.remaining_mib,
+            already_released=outcome.already_released,
+            counted_when_released=outcome.counted_when_released,
+            pending_cluster_update=outcome.pending_cluster_update,
         )
 
     @app.get("/reservations/{reservation_id}", response_model=ReservationDetail)
@@ -142,6 +206,8 @@ def create_app(store: ReservationStore | None = None) -> FastAPI:
             default_memory_mib=reservation.default_memory_mib,
             default_version=reservation.default_version,
             released=reservation.released,
+            counted_in_snapshot=reservation.counted_in_snapshot,
+            released_from_snapshot=reservation.released_from_snapshot,
         )
 
     return app
